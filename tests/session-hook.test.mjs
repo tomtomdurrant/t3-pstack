@@ -1,6 +1,7 @@
-// Each runtime's shipped SessionStart command, run for real: the mandate is
-// injected unless the model sheet turns it off. The sheet is the machine's,
-// or, until the installer moves it there, that runtime's home sheet.
+// Each runtime's shipped SessionStart command, run for real: in a session T3
+// Code started, the mandate is injected unless the model sheet turns it off,
+// and anywhere else nothing is. The sheet is the machine's, or, until the
+// installer moves it there, that runtime's home sheet.
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -9,7 +10,9 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { agentSkills } from "../tools/generate.mjs";
+import { hooksFile as antigravityHooksFile } from "../tools/install/antigravity.mjs";
 import { hookCommand as kiroHookCommand } from "../tools/install/kiro.mjs";
+import { hostCases, t3Env } from "./session-hook-hosts.mjs";
 import { sheetCases, writeSheet } from "./session-hook-sheets.mjs";
 
 const pluginRoot = fileURLToPath(new URL("../plugins/pstack/", import.meta.url));
@@ -17,19 +20,22 @@ const mandate = readFileSync(join(pluginRoot, "hooks/session-start-context.md"),
 const codexManifest = JSON.parse(readFileSync(join(pluginRoot, ".codex-plugin/plugin.json"), "utf8"));
 
 // Claude Code loads hooks/hooks.json by convention; Codex loads the file its
-// manifest names; Antigravity loads hooks.json at the plugin root; Kiro loads
-// the hooks file the installer writes into its home.
+// manifest names; Devin loads hooks.json at the plugin root; Antigravity loads
+// the hooks.json the installer writes at its copy's root; Kiro loads the hooks
+// file the installer writes into its home.
 const sessionStart = Object.fromEntries(
   Object.entries({ claude: "hooks/hooks.json", codex: codexManifest.hooks }).map(([runtime, file]) => [
     runtime,
     JSON.parse(readFileSync(join(pluginRoot, file), "utf8")).hooks.SessionStart[0],
   ]),
 );
-const antigravityHooks = JSON.parse(readFileSync(join(pluginRoot, "hooks.json"), "utf8"))["t3-pstack"].SessionStart;
+const devinHooks = JSON.parse(readFileSync(join(pluginRoot, "hooks.json"), "utf8"));
+const antigravityHooks = (platform) => JSON.parse(antigravityHooksFile(platform))["t3-pstack"].SessionStart;
 const commands = {
   claude: sessionStart.claude.hooks[0].command,
   codex: sessionStart.codex.hooks[0].command,
-  antigravity: antigravityHooks[0].command,
+  antigravity: antigravityHooks("linux")[0].command,
+  devin: devinHooks.SessionStart?.[0].hooks[0].command,
   kiro: kiroHookCommand(pluginRoot),
 };
 
@@ -38,6 +44,13 @@ const decodeAntigravity = (out) => {
   const steps = JSON.parse(out).injectSteps;
   expect(steps).toHaveLength(1);
   return steps[0].systemMessage.systemMessage;
+};
+
+// Devin injects SessionStart context only from this JSON.
+const decodeDevin = (out) => {
+  const reply = JSON.parse(out);
+  expect(reply).toEqual({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: expect.any(String) } });
+  return reply.hookSpecificOutput.additionalContext;
 };
 
 const decodeKiro = (out) => {
@@ -75,6 +88,16 @@ const runtimes = {
     reply: decodeAntigravity,
     silent: "{}\n",
   },
+  // Devin exports CLAUDE_PLUGIN_ROOT. It has no home sheet, so its cases use
+  // the machine sheet.
+  devin: {
+    hooks: "devin",
+    sheetDir: ".config/t3-pstack",
+    sheetFile: "models.md",
+    env: () => ({}),
+    reply: decodeDevin,
+    silent: "{}\n",
+  },
   // Kiro names no plugin root, so the hook must use the one its command passes.
   kiro: {
     hooks: "kiro",
@@ -85,7 +108,8 @@ const runtimes = {
   },
 };
 
-function runHook(runtime, sheet, command = commands[runtimes[runtime].hooks]) {
+// `host` is the environment T3 or another app hands the host; by default, T3's.
+function runHook(runtime, sheet, command = commands[runtimes[runtime].hooks], host = t3Env[runtimes[runtime].hooks]) {
   const home = mkdtempSync(join(tmpdir(), "pstack-hook-"));
   const { sheetDir, sheetFile = "t3-pstack-models.md", env } = runtimes[runtime];
   const sheetRoot = join(home, sheetDir);
@@ -96,7 +120,7 @@ function runHook(runtime, sheet, command = commands[runtimes[runtime].hooks]) {
   try {
     const r = spawnSync("sh", ["-c", command], {
       cwd: pluginRoot,
-      env: { PATH: process.env.PATH, HOME: home, CLAUDE_PLUGIN_ROOT: pluginRoot, ...env(sheetRoot) },
+      env: { PATH: process.env.PATH, HOME: home, CLAUDE_PLUGIN_ROOT: pluginRoot, ...host, ...env(sheetRoot) },
       encoding: "utf8",
     });
     return { status: r.status, out: r.stdout, err: r.stderr };
@@ -126,7 +150,7 @@ describe("SessionStart hook", () => {
       const r = runHook("claude", null, `"\${CLAUDE_PLUGIN_ROOT}/hooks/session-start.sh" ${arg}`);
       expect(r.status).not.toBe(0);
       expect(r.out).toBe("");
-      expect(r.err.trimEnd().split("\n")).toEqual([`session-start.sh: unknown runtime '${arg}' (expected claude, codex, antigravity, or kiro)`]);
+      expect(r.err.trimEnd().split("\n")).toEqual([`session-start.sh: unknown runtime '${arg}' (expected claude, codex, antigravity, devin, or kiro)`]);
     });
   }
 
@@ -157,16 +181,48 @@ describe("SessionStart hook", () => {
   }
 });
 
+describe("the host gate", () => {
+  for (const runtime of Object.keys(commands)) {
+    const { reply = (out) => out, silent = "" } = runtimes[runtime];
+    describe(runtime, () => {
+      for (const { name, env, t3 } of hostCases) {
+        test(`${t3 ? "injects the mandate" : "injects nothing"} in ${name}`, () => {
+          const r = runHook(runtime, null, undefined, env);
+          expect({ ...r, out: t3 ? reply(r.out) : r.out }).toEqual({ status: 0, out: t3 ? mandate : silent, err: "" });
+        });
+        if (t3) {
+          test(`injects nothing in ${name} when the sheet turns the hook off`, () => {
+            expect(runHook(runtime, "session hook: off\n", undefined, env)).toEqual({ status: 0, out: silent, err: "" });
+          });
+        }
+      }
+    });
+  }
+});
+
 describe("the machine sheet", () => {
   const run = (runtime, home, env = {}) =>
     spawnSync("sh", ["-c", sessionStart[runtime].hooks[0].command], {
-      env: { PATH: process.env.PATH, HOME: home, CLAUDE_PLUGIN_ROOT: pluginRoot, ...env },
+      env: { PATH: process.env.PATH, HOME: home, CLAUDE_PLUGIN_ROOT: pluginRoot, ...t3Env[runtime], ...env },
       encoding: "utf8",
     }).stdout;
 
   test("Antigravity loads its one SessionStart hook with no timeout of its own", () => {
-    expect(Object.keys(JSON.parse(readFileSync(join(pluginRoot, "hooks.json"), "utf8")))).toEqual(["t3-pstack"]);
-    expect(antigravityHooks).toEqual([{ type: "command", command: "sh ./hooks/session-start.sh antigravity" }]);
+    expect(antigravityHooks("linux")).toEqual([{ type: "command", command: "sh ./hooks/session-start.sh antigravity" }]);
+  });
+
+  // session-start.ps1 writes these bytes on Windows too.
+  test("Antigravity's reply is the context as one JSON string", () => {
+    const reply = `{"injectSteps":[{"systemMessage":{"systemMessage":${JSON.stringify(mandate)}}}]}\n`;
+    expect(runHook("antigravity", null)).toEqual({ status: 0, out: reply, err: "" });
+  });
+
+  // Devin fires a SessionStart hook whose matcher is empty, and not one with
+  // Claude Code's matcher (#87).
+  test("Devin loads its one SessionStart hook from the plugin root, with an empty matcher", () => {
+    expect(devinHooks).toEqual({
+      SessionStart: [{ matcher: "", hooks: [{ type: "command", command: '"${CLAUDE_PLUGIN_ROOT}/hooks/session-start.sh" devin' }] }],
+    });
   });
 
   test.each(["claude", "codex"])("decides over the %s home sheet", (runtime) => {
@@ -186,18 +242,18 @@ describe("the machine sheet", () => {
     }
   });
 
-  test("moves with XDG_CONFIG_HOME on antigravity", () => {
+  test.each(["antigravity", "devin"])("moves with XDG_CONFIG_HOME on %s", (runtime) => {
     const home = mkdtempSync(join(tmpdir(), "pstack-hook-"));
     const run = (env = {}) =>
-      spawnSync("sh", ["-c", commands.antigravity], {
+      spawnSync("sh", ["-c", commands[runtime]], {
         cwd: pluginRoot,
-        env: { PATH: process.env.PATH, HOME: home, PLUGIN_ROOT: pluginRoot, ...env },
+        env: { PATH: process.env.PATH, HOME: home, PLUGIN_ROOT: pluginRoot, CLAUDE_PLUGIN_ROOT: pluginRoot, ...t3Env[runtime], ...env },
         encoding: "utf8",
       }).stdout;
     try {
       mkdirSync(join(home, "xdg/t3-pstack"), { recursive: true });
       writeFileSync(join(home, "xdg/t3-pstack/models.md"), "session hook: off\n");
-      expect(decodeAntigravity(run())).toBe(mandate);
+      expect(runtimes[runtime].reply(run())).toBe(mandate);
       expect(run({ XDG_CONFIG_HOME: join(home, "xdg") })).toBe("{}\n");
     } finally {
       rmSync(home, { recursive: true, force: true });
@@ -223,7 +279,7 @@ describe("without a machine sheet, each host reads only its own home sheet", () 
     try {
       const run = (runtime) =>
         spawnSync("sh", ["-c", sessionStart[runtime].hooks[0].command], {
-          env: { PATH: process.env.PATH, HOME: home, CLAUDE_PLUGIN_ROOT: pluginRoot },
+          env: { PATH: process.env.PATH, HOME: home, CLAUDE_PLUGIN_ROOT: pluginRoot, ...t3Env[runtime] },
           encoding: "utf8",
         }).stdout;
       mkdirSync(join(home, ".codex"));

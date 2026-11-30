@@ -3,6 +3,9 @@ set -eu
 
 # Each runtime's hooks file passes its own name.
 # Literal plugin paths, so a static reader of the hooks files can follow them.
+# A runtime that reads a JSON reply sets the text around the context string.
+reply_head=
+reply_tail=
 case "${1:-}" in
   claude)
     home_sheet="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/t3-pstack-models.md"
@@ -19,6 +22,18 @@ case "${1:-}" in
     home_sheet=
     reader="${PLUGIN_ROOT}/skills/setup-pstack/scripts/read-sheet.sh"
     context="${PLUGIN_ROOT}/hooks/session-start-context.md"
+    # Antigravity injects each step's text as a system message.
+    reply_head='{"injectSteps":[{"systemMessage":{"systemMessage":'
+    reply_tail='}}]}'
+    ;;
+  devin)
+    # No released version read a sheet in a Devin home.
+    home_sheet=
+    reader="${CLAUDE_PLUGIN_ROOT}/skills/setup-pstack/scripts/read-sheet.sh"
+    context="${CLAUDE_PLUGIN_ROOT}/hooks/session-start-context.md"
+    # Devin injects SessionStart context only from this JSON on stdout.
+    reply_head='{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":'
+    reply_tail='}}'
     ;;
   kiro)
     # Kiro names no plugin root, so the installer's hooks file passes it. No
@@ -28,7 +43,7 @@ case "${1:-}" in
     context="$2/hooks/session-start-context.md"
     ;;
   *)
-    echo "session-start.sh: unknown runtime '${1:-}' (expected claude, codex, antigravity, or kiro)" >&2
+    echo "session-start.sh: unknown runtime '${1:-}' (expected claude, codex, antigravity, devin, or kiro)" >&2
     exit 2
     ;;
 esac
@@ -42,19 +57,35 @@ sheet="${XDG_CONFIG_HOME:-$HOME/.config}/t3-pstack/models.md"
 if ! { [ -f "$sheet" ] && [ -r "$sheet" ] && normalized=$(sh "$reader" "$sheet"); }; then
   normalized=
 fi
+
+# The routing text names T3's tools, so only a session T3 Code started gets it.
+# T3 sets T3CODE_THREAD_ID and CLAUDE_CODE_ENTRYPOINT=t3-code for Claude Code,
+# CODEX_INTERNAL_ORIGINATOR_OVERRIDE for Codex, T3CODE_THREAD_ID and
+# T3_ACP_MCP_ENDPOINT for an ACP agent such as Kiro, and a GEMINI_HOME in its
+# state directory for Antigravity. A plain terminal and another app, such as
+# Orca, set none of them.
+t3=false
+if [ -n "${T3CODE_THREAD_ID:-}" ] || [ -n "${T3_ACP_MCP_ENDPOINT:-}" ] ||
+  [ "${CLAUDE_CODE_ENTRYPOINT:-}" = t3-code ] ||
+  [ "${CODEX_INTERNAL_ORIGINATOR_OVERRIDE:-}" = 'T3 Code' ]; then
+  t3=true
+fi
+case "${GEMINI_HOME:-}" in
+  */providers/antigravity/*) t3=true ;;
+esac
+
 off=false
-if printf '%s\n' "$normalized" | grep -qx 'session hook: off'; then
+if ! $t3 || printf '%s\n' "$normalized" | grep -qx 'session hook: off'; then
   off=true
 fi
 
-# Antigravity reads a JSON reply and injects each step's text as a system message.
-if [ "$1" = antigravity ]; then
+if [ -n "$reply_head" ]; then
   if $off; then
     echo '{}'
   else
-    awk 'BEGIN { printf "{\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":\"" }
+    awk -v head="$reply_head" -v tail="$reply_tail" 'BEGIN { printf "%s\"", head }
       { gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); gsub(/\t/, "\\t"); gsub(/\r/, "\\r"); printf "%s\\n", $0 }
-      END { print "\"}}]}" }' "$context"
+      END { print "\"" tail }' "$context"
   fi
 elif ! $off; then
   cat "$context"

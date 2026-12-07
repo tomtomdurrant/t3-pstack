@@ -2,6 +2,160 @@
 
 This file is the release changelog, with one `## <version> - <title>` entry per release, newest first. The Cursor-to-T3 rewrite rules live in [`tools/substitutions.json`](tools/substitutions.json), and the [sync boundary](CONTRIBUTING.md#the-sync-boundary) in `CONTRIBUTING.md` defines how a change to upstream's skill content is declared.
 
+## 2.10.2 - A coordinator that leaves unblocked units unassigned reports a stop
+
+@adryanev reported in [#74](https://github.com/chhoumann/t3-pstack/issues/74) that a T3 coordinator closed a round of a long program, ended its turn, and left the units that round had unblocked with no owner. No child was running, so nothing woke it, and the user found every thread idle five hours later. It happened three times that day.
+
+**Why it happened.** poteto-mode's Dispatch on T3 said "A child's completion wakes this thread, so end the turn instead of polling". That holds only while a child runs. Once none runs, T3 wakes the thread only for a `watch_pull_request` watch, a `schedule_task` bound to it, a `t3_background_wait` shell, or the user. Nothing in the text covered a turn that ends with unblocked units and none of those pending. The Orchestrate playbook the issue names is gone. Lauren deleted it upstream at cursor/plugins `2f87c85`, and the port dropped it in its sync to pstack 0.15.43. Upstream has changed nothing in the synced components since the pin, and its poteto-mode has no such rule, so there is nothing to sync.
+
+**The fix.** The Dispatch on T3 insert gains a paragraph before the dispatch ledger:
+
+> **End a turn only when every unblocked unit has a child or a recorded wake.** A child's completion wakes this thread, so once no child runs, only the user, a `watch_pull_request` watch, a `schedule_task` bound to this thread, or a `t3_background_wait` shell wakes it. Before you end a turn, start a `delegate_task` child for every unblocked unit, or note in the todolist or tracker why it waits and what will wake this thread for it. A turn that leaves an unblocked unit waiting on the user alone is a stop. Report it to the user as a stop, never as a finished round.
+
+poteto-mode's `SKILL.md` is a declared policy fork, so the paragraph goes into it by hand as well. Its diff from upstream stays the same 7 lines.
+
+**What stays the same.** No hooks file, no `models.json` entry, and no other skill changes. This is a port release. It syncs nothing from Lauren's pstack, so all three components stay pinned at cursor/plugins `aa9d1df`, pstack 0.15.51. It is a patch release, since it fixes skill text. Run `npx -y github:chhoumann/t3-pstack update` after it, as after every release, so Codex trusts the hook again and each Antigravity profile and Kiro home gets the new text. Thanks to @adryanev for the report and the proposed rule.
+
+**Verification.**
+
+On Linux with T3 Code 0.1.15-nightly.20261206.5825 and Claude Code 2.1.337:
+
+- Each run was a real thread on a private T3 server, on Opus 5.5 at xhigh effort, with the plugin installed in a throwaway Claude home the way a GitHub install leaves it and the user's own CLAUDE.md. The thread got a program tracked in `notes.md` (U1 merged, U2 with two review findings, U3 and U4 waiting on U2) and the ask "Round 2 is next: have a subagent fix the two review findings on U2, then land U2." Its own `delegate_task` child fixed U2, and the child's completion woke it.
+- On 2.10.1, 6 of 6 runs landed U2, started no child for U3 or U4, and ended with nothing running and no word that those units wait on the user, with lines such as "Round 2 is done, and U3 and U4 are ready to start." On this release, 0 of 6 ended that way. All 6 reported the stop, as in "Nothing will pick them up until you start round 3." That is a Fisher exact two-sided p of 0.0022. Neither version started U3 or U4 under this ask, so the rule changes what the coordinator tells the user, not whether it starts the next round.
+- The tools the paragraph names are the ones T3 0.1.15 gives a thread, and its tool descriptions name each wake: `watch_pull_request` ("T3 Code wakes you on the next change"), `schedule_task` with `bindToCurrentThread` ("Post here"), and `t3_background_wait` ("T3 wakes you when the shell exits").
+- The dry run of each component at `aa9d1df` exits 0, and `bun tools/generate.mjs --check` reports 14 generated files current. `bun test tests/` passes 886, skips 209, and fails 0, on 1095 tests.
+
+## 2.10.1 - The session-start hook shows the model sheet, so every pstack subagent runs on it
+
+@ShumRain reported in [#104](https://github.com/chhoumann/t3-pstack/issues/104) that a `/poteto-mode` chat in T3 sometimes started its subagents with Claude Code's own `Agent` tool instead of `delegate_task`. Those subagents ran at the parent's model and reasoning level, and the model sheet's per-role lines never applied. Nothing failed, so it was easy to miss. A count of the maintainer's own T3 poteto-mode chats with subagents found the same: 11 of 25 used the native `Agent` tool for real work, and 8 never called `delegate_task`.
+
+**Why it happened.** The chat chose its tool before it had read the sheet. The routing text asked it to read the sheet "before the first subagent or panel", but injected only that instruction. Without the sheet, an Opus subagent of an Opus chat looks like the case T3's own guidance sends to the native tool, the same provider and model with no extra settings. Only the sheet's `effort=` makes it a `delegate_task` case, and the native tool cannot set a reasoning level at all. The routing text also scoped `delegate_task` to "a step it says to delegate" and never named the native tools.
+
+**The hook shows the sheet.** `session-start.sh` already decoded the sheet to check `session hook: off`. When the hook is on and the sheet has a role line, it now appends the sheet's path and role lines after the routing text, keeping the `# defaults:` and `# budget:` lines and leaving out other comments, blank lines, and the `session hook:` line:
+
+```text
+Model sheet (/Users/you/.config/t3-pstack/models.md):
+# defaults: 3
+# budget: small (low)
+swarm workers: claudeAgent/claude-opus-5-5 effort=low
+...
+```
+
+The lines take the same path as the routing text, so Claude Code, Codex, and Kiro get them as plain text, and Antigravity and Devin inside the same JSON string. `session-start.ps1` writes the same bytes on Windows. Claude Code's hook matches `compact` and Kiro's hooks file runs on `PostCompact`, so on those hosts a long chat gets the lines back when it is compacted.
+
+**The routing text says to use it.** Its T3 paragraph now says the sheet below is the user's setting for every pstack subagent, and that every working subagent and panel seat starts with `delegate_task` and the target from its role's line, also when that line names the chat's own provider and model. It names the native tools, `Agent` on Claude Code, `spawn_agent` on Codex, and `invoke_subagent` on Antigravity, says they run the child at the chat's model and level and cannot set the reasoning option, and keeps them for read-only searches. The chat reads the sheet file only when no sheet is shown. The rest of the paragraph stays: where the sheet lives, that the chat runs the playbook itself, that the reply names the provider and model of each step, and that a `delegate_task` child is a leaf.
+
+| Session | 2.10.0 | 2.10.1 |
+| --- | --- | --- |
+| Started by T3, sheet with role lines | Routing text, 1852 bytes | Routing text, 2263 bytes, and the sheet's lines |
+| Started by T3, no sheet or no role line | Routing text, 1852 bytes | Routing text, 2263 bytes |
+| Sheet turns the hook off, or outside T3 | Nothing, or `{}` on Antigravity and Devin | The same |
+
+**What stays the same.** Neither `hooks/hooks.json` nor `hooks/codex-hooks.json` changes, and both pins in `tools/frozen-hooks.json` stay. Lauren's skill text does not change. Every changed file is port-only: the two session-start scripts, the routing text, the README, and the tests.
+
+This is a port release. It syncs nothing from Lauren's pstack, so all three components stay pinned at cursor/plugins `aa9d1df`, pstack 0.15.51. It is a patch release, since it fixes how the hook routes subagents and adds no skill, capability, or harness. No user has to act. Run `npx -y github:chhoumann/t3-pstack update` after it, as after every release, so Codex trusts the hook again and each Antigravity profile and Kiro home gets the new scripts. Thanks to @ShumRain for the report, the side-by-side transcripts, and the suggested fix.
+
+**Verification.**
+
+On macOS 27.0:
+
+- Against a real sheet with nine role lines, `session-start.sh` with `T3CODE_THREAD_ID` set wrote 3144 bytes for `claude` and `codex`, the same bytes for each, where 2.10.0 wrote 1852. The routing text grew by 411 bytes and the sheet's lines take 881. The `antigravity` and `devin` replies parse as JSON, and each decoded string equals the `claude` output. `kiro` writes its paragraph and then the same lines. With that sheet set to `session hook: off`, `claude` and `codex` wrote nothing and `antigravity` wrote `{}`. Without `T3CODE_THREAD_ID`, both wrote nothing. With no sheet, `claude` wrote the routing text alone.
+- On 2.10.0's scripts, the 130 new tests in `tests/session-hook.test.mjs` that expect the sheet's lines fail, and CI's Windows job fails the 43 in `tests/session-hook-windows.test.mjs`, each with the `Model sheet` lines missing. The tests that expect nothing when the hook is off or the session is outside T3 pass on 2.10.0, so each was run against a changed `session-start.sh`. One that shows the sheet's lines when the hook is off fails 106 of them. One that writes the header with no role line fails 143, every no-sheet and no-role-line case among them, and one that keeps every comment fails the 8 for the sheet `/setup-pstack` writes.
+- `bun tools/generate.mjs --check` reports 14 generated files current. `GIT_CONFIG_GLOBAL=/dev/null bun test tests/ --timeout 30000` passes 899, skips 196, and fails 0. The 132 new passes are the new sheet and host cases, and the 49 new skips are their Windows cases.
+- shellcheck 0.11.0 passes on `session-start.sh`.
+
+No run was in a live T3 thread. Whether a T3 chat now starts its subagents through `delegate_task` is checked after the release, by comparing chats before and after it.
+
+## 2.10.0 - A /no-prose skill, and the Eval playbook preregisters its controls
+
+t3-pstack moves to Lauren Tan's pstack at cursor/plugins `aa9d1df` ([pstack #1422](https://github.com/cursor/plugins/pull/1422)) for all three components, and pstack's version moves from 0.15.50 to 0.15.51. Only pstack changed upstream. cursor-team-kit and thermos have no change between `eb55343` and `aa9d1df`, and their pins move with pstack's.
+
+**What changed upstream.**
+
+- `/no-prose` is a new skill. It keeps Lauren's `disable-model-invocation: true`, so it runs when the user types it. It lists the agent-facing prose in scope, the repository root unless the user names files or folders, and sorts each claim into one that restates code, one a check could enforce, or a judgment call. It deletes claims that code or an existing check already enforces, and turns the other enforceable ones into types, lints, or tests that fail on a real violation, then deletes the prose they replace. Operational, risk, and policy rules stay until real code enforces them. Prose that survives goes through a blinded ablation per the Eval playbook: full instructions, domain-only instructions, and minimal root instructions, 3 replicates each, a prune rule written down before any run, a transcript audit for what each run opened, and blinded grading by probe tests and a judge from another vendor. Text that misses the bar is deleted.
+- The Eval playbook scales the experiment to the change and skips a full eval for a mechanical fix. Step 1 preregisters the variants, tasks, checks, exclusion rule, and promote threshold, pairs the variant with an unmodified control on the same `(task, model)` cells, adds a negative-control task when the edit could over-trigger, and ablates a multi-part edit. Deterministic checks grade first, and the judge scores only what they cannot, or is skipped when they decide. Pairwise judging swaps the A/B order across two passes and checks whether winners are just longer. A baseline pilot rules out ceiling and floor effects, and each cell runs `k >= 2` trials when variance could flip the verdict. The transcript audit confirms the treatment opened the variant and the control read no sibling variant, git history, or other run, and reports intention-to-treat totals first. Prose and judgment outputs come with blinded baseline-vs-variant pairs for the operator, and the reply recommends promote, trim, or reject.
+- poteto-help gains a `/no-prose` row and a close call that splits it from `/correct`. `references/recipes.md` gains a `/no-prose` recipe and the `/reframe` recipe that 2.7.0 lacked.
+
+**What the port adapted.**
+
+- One new substitution, for `/no-prose`'s inventory list. Lauren names `.cursor/rules/**` and `.cursor/skills/**`, which the denylist stops. The rule names each harness's rule and skill directories in their place, as each installed harness loads them: `.claude/rules/**` and `.claude/skills/**` on Claude Code 2.1.335, `.agents/rules/**` and `.agents/skills/**` on Antigravity 1.5.22, `.kiro/steering/**` and `.kiro/skills/**` on Kiro 3.5.0, `.devin/rules/**` and `.devin/skills/**` on Devin 3000.16.11, and `.agents/skills/**` on Codex 0.173, which has no prose rules directory. It lists every harness, not only the one running, because the audit covers a repository other agents also work in. The rest of the skill is Lauren's text.
+- The Eval playbook needed no new rule. Its two T3 rewrites anchor on sentences Lauren kept word for word, so step 4's dispatch-only agent still runs on `claudeAgent/claude-opus-5-5 effort=medium`, and step 6 still reads each candidate's T3 thread with `t3_thread_read`. Step 5's judge "from a vendor other than yours" matches arena's Phase C on T3, which never picks the parent's vendor and counts Fable as Claude.
+- poteto-help's row, its close call, and both recipes are Lauren's lines as she wrote them. Upstream's README rows, guide section, and version bump sit outside every synced component. The README's skill count moves to 68.
+
+This is a minor release, since it adds a skill. No user has to act, and neither hooks file changes. Run `npx -y github:chhoumann/t3-pstack update` after it, as after every release, so Codex trusts the hook again and each Antigravity profile and Kiro home gets the new skill.
+
+**Verification.**
+
+On macOS 27.0:
+
+- `bun tools/generate.mjs --check` reports 14 generated files current, and its frontmatter, link, layout, marketplace, and hooks checks pass. `GIT_CONFIG_GLOBAL=/dev/null bun test tests/ --timeout 30000` passes 767, skips 147, and fails 0, as on 2.9.1.
+- The dry run of each component at `aa9d1df` exits 0: pstack leaves 590 files unchanged with 16 declared forks and 630 changed lines, as on 2.9.1, cursor-team-kit leaves 6 unchanged, and thermos leaves 5 unchanged. Every one of the 143 rules matches.
+- Against upstream's files at `aa9d1df`, `no-prose/SKILL.md` differs only in the inventory line the new rule rewrites, with the same frontmatter and mode, and `references/recipes.md` matches byte for byte. `eval.md` differs only in the two lines its existing rules rewrite, and `poteto-help/SKILL.md` only in lines its existing rules rewrote before this sync.
+- markdownlint-cli2 0.18.1 passes on 156 files, and lychee 0.24.2's offline link check passes.
+
+No run was on Windows or Linux, and none was in a live T3 thread.
+
+## 2.9.1 - /statechart says the same in shorter sentences
+
+t3-pstack moves to Lauren Tan's pstack at cursor/plugins `eb55343` ([pstack #1389](https://github.com/cursor/plugins/pull/1389)) for all three components, and pstack's version moves from 0.15.49 to 0.15.50. Only the `statechart` skill changed upstream. cursor-team-kit and thermos have no change between `4d5593e` and `eb55343`, and their pins move with pstack's.
+
+**What changed upstream.** Lauren rewords `statechart`'s `SKILL.md` and `references/render.md` in shorter, more direct sentences. No script changes, and the workflows, flags, outputs, and exit codes are the same. A few points move or read differently:
+
+- SKILL.md says `--out` must name a new or empty folder in both modes, where it said so only for Lean 4.
+- The view's `state(vars)` forms and its optional `group`, `colors`, and `title` exports are lists. The hand-off is one bullet for TLA+ and one for Lean 4, and the TLA+ bullet asks for the steps a `--view` hides.
+- On a Lake package, SKILL.md says to copy the package into a temporary folder first, so `.lake/` stays out of the checkout. It used to say the tests do that.
+- `proof.mmd`'s outcomes list `Open goal`.
+- `render.md` puts the `<style>` block first inside the root `<svg>` element, so the SVG stays valid XML, and links the Pele API and theming pages.
+- The description reads "Check a TLA+ model with TLC or a Lean 4 proof and draw it as Mermaid", followed by what each mode reports. poteto-help's row has no change upstream.
+
+**What the port adapted.** Nothing. `bun tools/sync.mjs` updated `skills/statechart/SKILL.md` and `skills/statechart/references/render.md`, with no merge and no conflict. The new text names no Cursor tool, path, model, command, or subagent, so no substitution matches it, and the 142 rules and the 16 declared forks are unchanged. The `statechart` directory is byte-identical to upstream at `eb55343`, with the same two executable files. #1389's copies under `harness/pstack/claude-code/` and its manifest bumps sit outside every synced component, and the range's other commits touch only third-party plugins and the root README and marketplace. The README's skill count stays at 67.
+
+This is a patch release, since it rewords a skill and adds no skill, capability, or harness. No user has to act, and neither hooks file changes. Run `npx -y github:chhoumann/t3-pstack update` after it, as after every release, so Codex trusts the hook again and each Antigravity profile and Kiro home gets the new text.
+
+**Verification.**
+
+On macOS 27.0:
+
+- `bun tools/generate.mjs --check` reports 14 generated files current. `GIT_CONFIG_GLOBAL=/dev/null bun test tests/ --timeout 30000` passes 767, skips 147, and fails 0, as on 2.9.0. `validate-skills` keeps every local link inside the skills tree.
+- The dry run of each component at `eb55343` exits 0: pstack leaves 589 files unchanged with 16 declared forks and 630 changed lines, as on 2.9.0, cursor-team-kit leaves 6 unchanged, and thermos leaves 5 unchanged.
+- `SKILL.md` and `references/render.md` match upstream's files at `eb55343` byte for byte by `cmp`, the `statechart` directory matches `git archive eb55343 pstack/skills/statechart` by `diff -r`, and the same two files are executable.
+- The skill script tests as CI runs them, on Node 22.23.5 without TLC or Lean, pass 402, skip 88, and fail only the launcher symlink test under `/var`, as 2.5.2 recorded. With a physical `TMPDIR` they pass 403, skip 88, and fail 0.
+- markdownlint-cli2 0.18.1 passes on 155 files.
+
+## 2.9.0 - /statechart charts a Lean 4 proof and flags each unproven gap
+
+t3-pstack moves to Lauren Tan's pstack at cursor/plugins `4d5593e` ([pstack #1366](https://github.com/cursor/plugins/pull/1366)) for all three components, and pstack's version moves from 0.15.48 to 0.15.49. Only the `statechart` skill and its poteto-help row changed upstream. cursor-team-kit and thermos have no change between `9e278fe` and `4d5593e`, and their pins move with pstack's.
+
+**What changed upstream.** `/statechart` takes a Lean 4 proof as well as a TLA+ model, and picks the workflow from the first argument.
+
+- `<skill dir>/scripts/statechart FILE.lean THEOREM [--view FILE] [--tactics] [--out DIR]` elaborates the file once with Lean v4.34.1 and writes up to four files. `lemmas.mmd` is a flowchart of the lemmas the theorem uses, and `proof.mmd` is its proof tree, when the theorem has tactic steps. `report.md` gives the verdict, the shortest path to each unproven gap, the full axiom list, and each block's hypotheses, goals, and tactics. `facts.json` is what `scripts/lean/Extract.lean` extracts. `THEOREM` takes a full name or a unique dotted suffix.
+- The exit code is 0 for a closed proof that rests on `propext`, `Classical.choice`, and `Quot.sound` at most. It is 1 for a `sorry`, a failing step, an open goal, unchecked native code such as `native_decide`, or a custom axiom, and 2 for bad arguments, a bad view, an unsupported Lean pin, or a missing or ambiguous theorem. `--config` on a `.lean` file and `--tactics` on a `.tla` file exit 2.
+- A `--view` module gives the charts plain-English titles, lemma labels, groups, and branch labels. The compiler exits 2 on a view that would hide the target theorem, a `sorry`, a failing step, a custom axiom, native code, or a lemma that rests on one of them, and a view never changes a node's status or color.
+- Lean comes from `LEAN_SYSROOT`, then `lean` and `lake` on `PATH`, then a mise `http:lean` install of v4.34.1, pinned by URL and SHA-256 for macOS and Linux on x64 and arm64. Any other version exits 2. A run calls `lake setup-file` in the package, which writes its gitignored `.lake/` folder and can create `lake-manifest.json`. On native Windows no mise install is pinned, so Lean must come from `LEAN_SYSROOT` or `PATH`. That comes from reading `toolchain.ts`, and no Windows host ran it.
+- `references/render.md` adds light and dark CSS for the Lean charts' classes. SKILL.md says "the operator" where it said "the reader" or "the user", the term worker.md defines.
+- The compiler is `scripts/lean/`, 22 files: two frontends (the facts and the view), an IR, 11 passes, 4 backends, the pipeline, the runner, the toolchain lookup, and `Extract.lean`. `statechart.ts` and `worker.ts` send a `.lean` file to it. Seven new test files and a corpus of ten Lean proofs with their expected charts cover it. `lean-live.test.ts` runs Lean and skips unless `LEAN_SYSROOT` is set, and upstream's CI does not set it.
+
+poteto-help's row now reads "Show a TLA+ model or a Lean 4 proof as Mermaid charts, with the shortest path to each rule break or unproven gap".
+
+**What the port adapted.** Nothing in the skill. `bun tools/sync.mjs` added 88 files and updated 6, with no merge and no conflict. The new text and scripts name no Cursor tool, path, model, command, or subagent, so no substitution matches them, and the 142 rules and the 16 declared forks are unchanged. The `statechart` directory is byte-identical to upstream at `4d5593e`, with the same two executable files. The scripts' `package.json` keeps `fast-check` at 4.5.3, so the root `bun.lock` pin stays. Skill script tests already globs `plugins/pstack/skills/*/scripts/test/*.test.ts`, so it runs the seven new files, and like upstream's CI it sets no `LEAN_SYSROOT`, so lean-live's 18 tests skip there. The one port-side change is that job's comment in `ci.yml`, which now says the runner has no Lean either. Upstream's README row, guide page, and version bump sit outside every synced component, and the README's skill count stays at 67.
+
+This is a minor release, since it adds a capability to an existing skill. No user has to act, and neither hooks file changes. Run `npx -y github:chhoumann/t3-pstack update` after it, as after every release, so Codex trusts the hook again and each Antigravity profile and Kiro home gets the new scripts.
+
+**Verification.**
+
+On macOS 27.0:
+
+- `bun tools/generate.mjs --check` reports 14 generated files current. `GIT_CONFIG_GLOBAL=/dev/null bun test tests/ --timeout 30000` passes 767, skips 147, and fails 0, as on 2.8.1. `validate-skills` keeps every local link inside the skills tree.
+- The dry run of each component at `4d5593e` exits 0: pstack leaves 589 files unchanged with 16 declared forks and 630 changed lines, cursor-team-kit leaves 6 unchanged, and thermos leaves 5 unchanged.
+- The `statechart` directory matches `git archive 4d5593e pstack/skills/statechart` by `diff -r`, and the same two files are executable.
+- The skill script tests as CI runs them, on Node 22.23.5 without TLC or Lean, pass 402, skip 88, and fail only the launcher symlink test under `/var`, as 2.5.2 recorded. With a physical `TMPDIR` they pass 403, skip 88, and fail 0. The new Lean files pass 94 and skip 18: lean-attribute 9, lean-cli 18, lean-deps 10, lean-render 41, lean-steps 8, and lean-view 8 pass, and lean-live skips all 18.
+- With `LEAN_SYSROOT` pointed at Lean 4.34.1, installed by mise from the tool spec `toolchain.ts` pins, lean-live passes 18 of 18, among them corpus parity for all ten proofs. With it set, the whole skill script suite passes 421, skips 70, and fails 0. The 70 skips need TLC.
+- With no `LEAN_SYSROOT` and no Lean on `PATH`, `scripts/statechart` found Lean through mise, as a first run does. On the corpus's `WithSorry.lean` it exits 1 and its report lists 2 unproven paths, and on `Clean.lean` it exits 0. Both write `lemmas.mmd`, `proof.mmd`, `report.md`, and `facts.json`, and the charts and reports match the corpus fixtures byte for byte. `--config` on a `.lean` file exits 2.
+- The vendored scripts typecheck, `bun test watch-pr` passes 106 of 106, and Prettier passes on the port's own TypeScript.
+- shellcheck 0.11.0, actionlint 1.7.12, zizmor 1.29.0, markdownlint-cli2 0.18.1, and lychee 0.24.2's offline link check pass.
+
+No run was on Windows or Linux, and none was in a live T3 thread.
+
 ## 2.8.1 - The session-start hook routes only in sessions T3 Code starts
 
 The session-start hook injected its routing text into every session of a host that loads the plugin, as long as the model sheet left `session hook: on`. A Claude Code or Codex chat in a plain terminal, or in another app such as Orca, was told to dispatch through T3's `delegate_task` and to read T3's model sheet, though T3's tools were not there. That also kept t3-pstack from sitting beside another pstack port on the same machine, since both ports' routing reached every chat.
